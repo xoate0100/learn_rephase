@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
-"""
-Setup GitHub Labels for Feedback System
-Creates all required labels for the feedback reporting system.
-"""
+"""Reconcile the feedback-system label catalog in the current GitHub repository."""
+
+from __future__ import annotations
 
 import argparse
 import os
 import re
+import subprocess
 import sys
-from typing import Dict, List, Optional
+from urllib.parse import quote
 
-try:
-    import requests
-except ImportError:
-    print("ERROR: requests library required. Install with: pip install requests")
-    sys.exit(1)
-
-
-# Label definitions with colors and descriptions
 LABELS = {
     # Base labels
     "feedback": {
@@ -72,210 +64,149 @@ LABELS = {
 }
 
 
-def get_repo_info(repo_url: str) -> tuple[Optional[str], Optional[str]]:
-    """Extract owner and repo from GitHub URL."""
-    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", repo_url)
+class LabelError(RuntimeError):
+    """Label inventory or mutation could not be verified."""
+
+
+def repository_slug(value: str) -> str:
+    match = re.fullmatch(
+        r"(?:(?:https://|ssh://git@)github\.com/|git@github\.com:)?"
+        r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+        value.strip(),
+    )
     if not match:
-        return None, None
-    return match.groups()
+        raise LabelError("expected a GitHub owner/repo or GitHub clone URL")
+    owner, repo = match.groups()
+    repo = repo.removesuffix(".git") if "github.com" in value else repo
+    if owner in {".", ".."} or repo in {"", ".", ".."}:
+        raise LabelError("invalid GitHub repository name")
+    return f"{owner}/{repo}"
 
 
-def create_label(
-    owner: str,
-    repo: str,
-    label_name: str,
-    color: str,
-    description: str,
-    token: str,
-) -> bool:
-    """Create or update a GitHub label."""
-    api_url = f"https://api.github.com/repos/{owner}/{repo}/labels/{label_name}"
+def resolve_repository(explicit: str, actions_repository: str, origin) -> str:
+    if actions_repository:
+        current = repository_slug(actions_repository)
+        if explicit and repository_slug(explicit).casefold() != current.casefold():
+            raise LabelError("workflow label target must match GITHUB_REPOSITORY")
+        return current
+    return repository_slug(explicit or origin())
 
-    headers = {
-        "Accept": "application/vnd.github.v3+json",
-        "Authorization": f"Bearer {token}",
-    }
 
-    payload = {
-        "name": label_name,
-        "color": color,
-        "description": description,
-    }
-
-    # Try to create label
-    response = requests.post(
-        f"https://api.github.com/repos/{owner}/{repo}/labels",
-        json=payload,
-        headers=headers,
-        timeout=10,
+def git_origin() -> str:
+    result = subprocess.run(
+        ["git", "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
     )
+    if result.returncode:
+        raise LabelError("specify --repo or configure a GitHub origin")
+    return result.stdout.strip()
 
-    if response.status_code == 201:
-        print(f"  ✓ Created label: {label_name}")
-        return True
-    elif response.status_code == 401:
-        # Authentication failed
-        error_data = response.json() if response.text else {}
-        error_msg = error_data.get("message", "Bad credentials")
-        print(f"  ✗ Authentication failed for {label_name}: {error_msg}")
-        print(f"    Check that your token is valid and has 'repo' scope")
-        return False
-    elif response.status_code == 422:
-        # Label already exists, try to update it
-        response = requests.patch(
-            api_url,
-            json=payload,
-            headers=headers,
+
+class GitHubLabels:
+    """Transport adapter. Reconciliation only depends on inventory and upserts."""
+
+    def __init__(self, session, repository: str, token: str):
+        self.session = session
+        self.endpoint = f"https://api.github.com/repos/{repository_slug(repository)}/labels"
+        self.headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def request(self, method: str, suffix: str, expected: int, **kwargs):
+        response = self.session.request(
+            method,
+            self.endpoint + suffix,
+            headers=self.headers,
             timeout=10,
+            allow_redirects=False,
+            **kwargs,
         )
-        if response.status_code == 200:
-            print(f"  ✓ Updated label: {label_name}")
-            return True
-        else:
-            print(f"  ✗ Failed to update label {label_name}: {response.status_code}")
-            return False
-    else:
-        print(f"  ✗ Failed to create label {label_name}: {response.status_code}")
-        if response.text:
-            try:
-                error_data = response.json()
-                error_msg = error_data.get("message", response.text[:200])
-                print(f"    Error: {error_msg}")
-            except:
-                print(f"    Error: {response.text[:200]}")
-        return False
+        if response.status_code == expected:
+            return response
+        detail = ""
+        if response.status_code in {401, 403, 404}:
+            detail = " verify the job token's repository and issues: write for label writes"
+        raise LabelError(f"GitHub labels {method} returned HTTP {response.status_code}.{detail}")
+
+    def inventory(self):
+        current = {}
+        for page in range(1, 101):
+            response = self.request("GET", "", 200, params={"per_page": 100, "page": page})
+            rows = response.json()
+            if not isinstance(rows, list):
+                raise LabelError("invalid GitHub label inventory")
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                    raise LabelError("invalid GitHub label entry")
+                key = row["name"].casefold()
+                if key in current:
+                    raise LabelError("duplicate label encountered during inventory")
+                current[key] = row
+            if "next" not in response.links:
+                return current
+        raise LabelError("label inventory exceeded pagination limit")
+
+    def create(self, name, spec):
+        self.request("POST", "", 201, json={"name": name, **spec})
+
+    def update(self, name, spec):
+        self.request("PATCH", "/" + quote(name, safe=""), 200, json=spec)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        prog="setup_github_labels.py",
-        description="Create GitHub labels for feedback system",
-    )
-    parser.add_argument(
-        "--repo",
-        default="",
-        help="Repository URL (default: from META_FRAMEWORK_VERSION.yaml)",
-    )
-    parser.add_argument(
-        "--github-token",
-        default="",
-        help="GitHub token (or set GITHUB_TOKEN env var)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be created without creating",
-    )
-
-    args = parser.parse_args()
-
-    # Get repository URL
-    repo_url = args.repo
-    if not repo_url:
-        # Try to read from version manifest
-        try:
-            import pathlib
-
-            import yaml
-
-            version_file = pathlib.Path("0_phase0_bootstrap/META_FRAMEWORK_VERSION.yaml")
-            if version_file.exists():
-                with open(version_file, "r", encoding="utf-8") as f:
-                    manifest = yaml.safe_load(f)
-                    repo_url = manifest.get("template_repo", "")
-        except Exception:
-            pass
-
-    if not repo_url:
-        print("ERROR: Repository URL required")
-        print("Specify --repo or set template_repo in META_FRAMEWORK_VERSION.yaml")
-        return 1
-
-    owner, repo = get_repo_info(repo_url)
-    if not owner or not repo:
-        print(f"ERROR: Could not parse repository URL: {repo_url}")
-        return 1
-
-    print(f"Repository: {owner}/{repo}")
-    print(f"Labels to create: {len(LABELS)}")
-    print()
-
-    # Get GitHub token
-    github_token = args.github_token or os.environ.get("GITHUB_TOKEN", "")
-    if not github_token:
-        print("ERROR: GitHub token required")
-        print("Specify --github-token or set GITHUB_TOKEN environment variable")
-        print()
-        print("To create a token:")
-        print("1. GitHub Settings → Developer settings → Personal access tokens → Tokens (classic)")
-        print("2. Generate new token (classic) with 'repo' scope")
-        print("3. Use token with --github-token or export GITHUB_TOKEN=your_token")
-        print()
-        print("Note: Token must have 'repo' scope to create labels")
-        return 1
-
-    # Validate token by checking if we can access the repo
-    print("Validating token...")
-    test_url = f"https://api.github.com/repos/{owner}/{repo}"
-    test_headers = {
-        "Accept": "application/vnd.github.v3+json",
-        "Authorization": f"Bearer {github_token}",
-    }
-    test_response = requests.get(test_url, headers=test_headers, timeout=10)
-    if test_response.status_code == 401:
-        print("ERROR: Token authentication failed")
-        print("Possible issues:")
-        print("  - Token is expired or invalid")
-        print("  - Token doesn't have 'repo' scope")
-        print("  - Token was revoked")
-        print()
-        print("To fix:")
-        print("1. Go to GitHub Settings → Developer settings → Personal access tokens")
-        print("2. Check if your token exists and has 'repo' scope")
-        print("3. If not, create a new token with 'repo' scope")
-        return 1
-    elif test_response.status_code == 404:
-        print("ERROR: Repository not found or not accessible")
-        print(f"  Repository: {owner}/{repo}")
-        print("  Check that the repository exists and you have access")
-        return 1
-    elif test_response.status_code != 200:
-        print(f"WARN: Token validation returned {test_response.status_code}")
-        print("  Continuing anyway...")
-    else:
-        print("✓ Token validated successfully")
-    print()
-
-    if args.dry_run:
-        print("=== DRY RUN: Would create the following labels ===")
-        for label_name, label_info in LABELS.items():
-            print(f"  {label_name}")
-            print(f"    Color: #{label_info['color']}")
-            print(f"    Description: {label_info['description']}")
-        return 0
-
-    # Create labels
-    print("Creating labels...")
-    success_count = 0
-    for label_name, label_info in LABELS.items():
-        if create_label(
-            owner,
-            repo,
-            label_name,
-            label_info["color"],
-            label_info["description"],
-            github_token,
+def reconcile(client, catalog=LABELS):
+    summary = {"created": 0, "updated": 0, "unchanged": 0}
+    current = client.inventory()
+    for name, spec in catalog.items():
+        existing = current.get(name.casefold())
+        if existing is None:
+            client.create(name, spec)
+            summary["created"] += 1
+        elif (
+            str(existing.get("color", "")).lower() != spec["color"].lower()
+            or (existing.get("description") or "") != spec["description"]
         ):
-            success_count += 1
+            client.update(existing["name"], spec)
+            summary["updated"] += 1
+        else:
+            summary["unchanged"] += 1
+    return summary
 
-    print()
-    print(f"Created/updated {success_count}/{len(LABELS)} labels")
 
-    if success_count == len(LABELS):
-        print("✓ All labels created successfully!")
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default="", help="GitHub owner/repo or clone URL")
+    parser.add_argument("--github-token", default="", help="Prefer GITHUB_TOKEN in the environment")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Print the catalog without calling GitHub"
+    )
+    args = parser.parse_args(argv)
+    try:
+        repo = resolve_repository(args.repo, os.environ.get("GITHUB_REPOSITORY", ""), git_origin)
+        print(f"Repository: {repo}")
+        if args.dry_run:
+            for name, label in LABELS.items():
+                print(f"{name}: #{label['color']} — {label['description']}")
+            return 0
+
+        token = args.github_token or os.environ.get("GITHUB_TOKEN")
+        if not token:
+            raise LabelError("GITHUB_TOKEN required with current-repository issues: write")
+        import requests
+
+        try:
+            with requests.Session() as session:
+                result = reconcile(GitHubLabels(session, repo, token))
+        except requests.RequestException as exc:
+            raise LabelError(f"GitHub labels request failed ({type(exc).__name__})") from exc
+        print(" ".join(f"{key}={value}" for key, value in result.items()))
         return 0
-    else:
-        print("⚠ Some labels failed to create. Check errors above.")
+    except (ImportError, LabelError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
 

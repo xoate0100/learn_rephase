@@ -110,9 +110,7 @@ class GitHubLabels:
 
     def __init__(self, session, repository: str, token: str):
         self.session = session
-        self.endpoint = (
-            f"https://api.github.com/repos/{repository_slug(repository)}/labels"
-        )
+        self.endpoint = f"https://api.github.com/repos/{repository_slug(repository)}/labels"
         self.headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -132,19 +130,13 @@ class GitHubLabels:
             return response
         detail = ""
         if response.status_code in {401, 403, 404}:
-            detail = (
-                " verify the job token's repository and issues: write for label writes"
-            )
-        raise LabelError(
-            f"GitHub labels {method} returned HTTP {response.status_code}.{detail}"
-        )
+            detail = " verify the job token's repository and issues: write for label writes"
+        raise LabelError(f"GitHub labels {method} returned HTTP {response.status_code}.{detail}")
 
     def inventory(self):
         current = {}
         for page in range(1, 101):
-            response = self.request(
-                "GET", "", 200, params={"per_page": 100, "page": page}
-            )
+            response = self.request("GET", "", 200, params={"per_page": 100, "page": page})
             rows = response.json()
             if not isinstance(rows, list):
                 raise LabelError("invalid GitHub label inventory")
@@ -188,19 +180,13 @@ def reconcile(client, catalog=LABELS):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="", help="GitHub owner/repo or clone URL")
+    parser.add_argument("--github-token", default="", help="Prefer GITHUB_TOKEN in the environment")
     parser.add_argument(
-        "--github-token", default="", help="Prefer GITHUB_TOKEN in the environment"
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print the catalog without calling GitHub",
+        "--dry-run", action="store_true", help="Print the catalog without calling GitHub"
     )
     args = parser.parse_args(argv)
     try:
-        repo = resolve_repository(
-            args.repo, os.environ.get("GITHUB_REPOSITORY", ""), git_origin
-        )
+        repo = resolve_repository(args.repo, os.environ.get("GITHUB_REPOSITORY", ""), git_origin)
         print(f"Repository: {repo}")
         if args.dry_run:
             for name, label in LABELS.items():
@@ -209,27 +195,17 @@ def main(argv=None) -> int:
 
         token = args.github_token or os.environ.get("GITHUB_TOKEN")
         if not token:
-            raise LabelError(
-                "GITHUB_TOKEN required with current-repository issues: write"
-            )
+            raise LabelError("GITHUB_TOKEN required with current-repository issues: write")
         import requests
 
         try:
             with requests.Session() as session:
                 result = reconcile(GitHubLabels(session, repo, token))
         except requests.RequestException as exc:
-            raise LabelError(
-                f"GitHub labels request failed ({type(exc).__name__})"
-            ) from exc
+            raise LabelError(f"GitHub labels request failed ({type(exc).__name__})") from exc
         print(" ".join(f"{key}={value}" for key, value in result.items()))
         return 0
-    except (
-        ImportError,
-        LabelError,
-        OSError,
-        ValueError,
-        subprocess.SubprocessError,
-    ) as exc:
+    except (ImportError, LabelError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
